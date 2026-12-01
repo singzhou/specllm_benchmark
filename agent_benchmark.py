@@ -100,6 +100,34 @@ def spec_metrics_delta(before, after, k):
     return delta
 
 
+def load_scenario_budgets(path):
+    with path.open(encoding="utf-8") as source:
+        profile = json.load(source)
+    if (
+        not isinstance(profile, dict)
+        or type(profile.get("schema_version")) is not int
+        or profile["schema_version"] != 1
+    ):
+        raise ValueError("expected a scenario profile with schema_version=1")
+    k = profile.get("num_speculative_tokens")
+    if type(k) is not int or k < 1:
+        raise ValueError("num_speculative_tokens must be a positive integer")
+    categories = profile.get("categories")
+    if not isinstance(categories, dict) or not categories:
+        raise ValueError("expected a nonempty categories object")
+    budgets = {}
+    for category, summary in categories.items():
+        if not isinstance(summary, dict) or "expected_verify_tokens" not in summary:
+            raise ValueError(f"category {category!r} is missing expected_verify_tokens")
+        budget = summary["expected_verify_tokens"]
+        if budget is None:
+            continue
+        if type(budget) is not int or not 1 <= budget <= k + 1:
+            raise ValueError(f"category {category!r}: expected_verify_tokens must be in 1..{k + 1}")
+        budgets[category] = budget
+    return k, budgets
+
+
 class ResultWriter:
     def __init__(self, path):
         self.path = path
@@ -114,8 +142,9 @@ class ResultWriter:
         self.file.close()
 
 class BenchmarkFramework:
-    def __init__(self, args):
+    def __init__(self, args, scenario_budgets=None):
         self.args = args
+        self.scenario_budgets = scenario_budgets
         # Agent 测试统一走 /v1/chat/completions 接口
         self.url = f'http://{args.ip}:{args.port}/v1/chat/completions'
         self.writer = ResultWriter(args.output_file)
@@ -210,6 +239,9 @@ class BenchmarkFramework:
             "stream": True,
             "stream_options": {"include_usage": True},
         }
+
+        if not warmup and self.scenario_budgets is not None and category in self.scenario_budgets:
+            js["expected_verify_tokens"] = self.scenario_budgets[category]
 
         # 如果测试集中带有 tools 定义，则带上 tools
         if tools:
@@ -380,6 +412,14 @@ class BenchmarkFramework:
             tasks_by_category[task.get('category', 'default')].append(task)
         metrics_by_category = getattr(self.args, 'metrics_by_category', False)
         try:
+            if self.scenario_budgets is not None:
+                missing = [category for category in tasks_by_category if category not in self.scenario_budgets]
+                covered = len(tasks) - sum(len(tasks_by_category[category]) for category in missing)
+                if not covered:
+                    raise ValueError("scenario profile has no matching categories with a verification budget")
+                print(f"Scenario budgets cover {covered}/{len(tasks)} requests.")
+                if missing:
+                    print(f"[Warning] Sending requests without expected_verify_tokens for categories: {missing}")
             warmup = self.run_warmup() if tasks else {'requests': 0, 'status': 'disabled'}
         except BaseException:
             self.writer.close()
@@ -410,6 +450,8 @@ class BenchmarkFramework:
                     "top_p": self.args.top_p,
                 }
             }
+            if self.scenario_budgets is not None:
+                header["__payload__"]["scenario_budget_file"] = str(self.args.scenario_budget_file.resolve())
             self.writer.file.write(json.dumps(header, ensure_ascii=False) + '\n')
 
         if self.args.spec_step_num > 0:
@@ -704,6 +746,8 @@ if __name__ == '__main__':
     parser.add_argument('--metrics-by-category', action='store_true',
                         help='Run categories sequentially (concurrent within each category) '
                              'and snapshot /metrics around each category')
+    parser.add_argument('--scenario-budget-file', type=Path,
+                        help='Category budgets from scenario_scripts/collect_ceval_acceptance.py')
     parser.add_argument('--warmup-requests', type=int, default=None,
                         help='Warmup request count (default: 2 * concurrency; 0 disables warmup)')
     parser.add_argument('--warmup-max-tokens', type=int, default=256,
@@ -716,6 +760,16 @@ if __name__ == '__main__':
     if not 0 <= args.metrics_settle_seconds <= 30:
         parser.error('--metrics-settle-seconds must be between 0 and 30')
 
+    scenario_budgets = None
+    if not args.analyze_only and args.scenario_budget_file is not None:
+        try:
+            k, scenario_budgets = load_scenario_budgets(args.scenario_budget_file)
+        except (OSError, ValueError) as exc:
+            parser.error(f'invalid --scenario-budget-file: {exc}')
+        if args.spec_step_num not in (0, k):
+            parser.error(f'--spec_step_num must match scenario profile num_speculative_tokens ({k})')
+        args.spec_step_num = k
+
     result_directory = Path(args.output_file).resolve().parent
     excel_path = result_directory / f'{result_directory.name}_analyzer.xlsx'
     try:
@@ -727,7 +781,7 @@ if __name__ == '__main__':
     base, ext = os.path.splitext(args.output_file)
     if not args.analyze_only:
         args.output_file = f"{base}_{timestamp}{ext}"
-        framework = BenchmarkFramework(args)
+        framework = BenchmarkFramework(args, scenario_budgets=scenario_budgets)
         framework.run(args.dataset)
 
     analyzer = MetricsAnalyzer(args.output_file, args.tokenizer_path)

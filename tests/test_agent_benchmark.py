@@ -12,13 +12,13 @@ import pytest
 
 BENCH = Path(os.environ.get('AICC_BENCHMARK_DIR', Path(__file__).resolve().parents[1]))
 ENTRY = BENCH / 'agent_benchmark.py'
-COMMON = BENCH / 'testsets' / 'common_200.jsonl'
+COMMON = BENCH / 'testsets' / 'common_200_openai.jsonl'
 
 
 @pytest.fixture
 def server():
     state = {'requests': [], 'metrics_reads': [], 'active': 0, 'peak': 0, 'gate': None,
-             'lock': threading.Lock()}
+             'spec_by_prompt': {}, 'lock': threading.Lock()}
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
@@ -63,12 +63,16 @@ def server():
                 self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
                 self.send_header('Transfer-Encoding', 'chunked')
                 self.end_headers()
+                spec = state['spec_by_prompt'].get(body['messages'][0]['content'], {
+                    'num_spec_tokens': 7, 'num_spec_steps': 1, 'num_draft_tokens': 7,
+                    'num_accepted_draft_tokens': 5,
+                })
                 events = [
-                    {'choices': [{'index': 0, 'delta': {'content': 'Hello'}}]},
-                    {'choices': [{'index': 0, 'delta': {'content': ' world'}, 'finish_reason': 'stop'}]},
+                    {'choices': [{'index': 0, 'delta': {'content': 'Hello'}, 'token_ids': [1]}]},
+                    {'choices': [{'index': 0, 'delta': {'content': ' world'}, 'token_ids': [2],
+                                  'finish_reason': 'stop'}]},
                     {'choices': [], 'usage': {'completion_tokens': 2, 'prompt_tokens': 25},
-                     'metrics': {'speculative_decoding': {'num_spec_steps': 1, 'num_draft_tokens': 7,
-                                                          'num_accepted_draft_tokens': 5}}},
+                     'metrics': {'speculative_decoding': spec}},
                 ]
                 if body['model'] == 'sse-error':
                     events.append({'error': {'message': 'backend failed'}})
@@ -100,7 +104,7 @@ def run_cli(server, dataset, output, extra=(), env=None):
                '--model', 'fixture', '--dataset', str(dataset), '--output_file', str(output),
                '--spec_step_num', '7', '--concurrency', '8',
                '--max_tokens', '32', '--request_timeout', '10', '--metrics-settle-seconds', '0',
-               *extra]
+               '--warmup-requests', '0', *extra]
     return subprocess.run(command, capture_output=True, text=True, timeout=40, env=env)
 
 
@@ -125,15 +129,18 @@ def write_dataset(path, rows):
 @pytest.mark.parametrize('dataset_name', ['common_200.jsonl', 'common_200_openai.jsonl'])
 def test_common_200_c8_uses_original_mixed_schedule_and_exports_excel(server, tmp_path, dataset_name):
     from openpyxl import load_workbook
-    dataset = COMMON.with_name(dataset_name)
+    dataset = COMMON
     rows = [json.loads(line) for line in dataset.read_text().splitlines() if line.strip()]
     assert len(rows) == 200
-    if dataset_name == 'common_200_openai.jsonl':
-        assert all('turns' not in row and row['tools'] == [] for row in rows)
-        assert all(len(row['messages']) == 1 and row['messages'][0]['role'] == 'user' for row in rows)
+    assert all('turns' not in row and row['tools'] == [] for row in rows)
+    assert all(len(row['messages']) == 1 and row['messages'][0]['role'] == 'user' for row in rows)
+    if dataset_name == 'common_200.jsonl':
+        for row in rows:
+            row['turns'] = [row.pop('messages')[0]['content']]
+        dataset = write_dataset(tmp_path / dataset_name, rows)
     messages = [row.get('messages') or [{'role': 'user', 'content': row['turns'][0]}] for row in rows]
     server[1]['gate'] = threading.Barrier(8)
-    output = tmp_path / 'common.jsonl'
+    output = tmp_path / 'result.jsonl'
     result = run_cli(server, dataset, output)
     assert result.returncode == 0, result.stdout + result.stderr
     assert len(read_results(output)) == len(server[1]['requests']) == 200
@@ -248,3 +255,109 @@ def test_excel_owner_lock_fails_before_first_post(server, tmp_path):
     assert result.returncode != 0
     assert not server[1]['requests']
     assert not (tmp_path / 'never.jsonl').exists()
+
+
+def run_collector(server, dataset, output):
+    return subprocess.run(
+        [sys.executable, str(BENCH / 'scenario_scripts' / 'collect_ceval_acceptance.py'),
+         '--dataset', str(dataset), '--ip', '127.0.0.1', '--port', str(server[0]),
+         '--output', str(output), '--concurrency', '2', '--max-tokens', '32',
+         '--no-enable-thinking', '--request-timeout', '5'],
+        capture_output=True, text=True, timeout=15,
+    )
+
+
+def test_collect_acceptance_then_send_agent_category_budgets(server, tmp_path):
+    baseline = write_dataset(tmp_path / 'ceval.jsonl', [
+        {'id': 'one', 'category': 'math', 'turns': ['one']},
+        {'id': 2, 'category': 'math', 'turns': ['two']},
+        {'id': 'three', 'category': 'history', 'turns': ['three']},
+    ])
+    server[1]['spec_by_prompt'].update({
+        'one': {'num_spec_tokens': 7, 'num_spec_steps': 1, 'num_draft_tokens': 7,
+                'num_accepted_draft_tokens': 0},
+        'two': {'num_spec_tokens': 7, 'num_spec_steps': 1, 'num_draft_tokens': 2,
+                'num_accepted_draft_tokens': 2},
+        'three': {'num_spec_tokens': 7, 'num_spec_steps': 0, 'num_draft_tokens': 0,
+                  'num_accepted_draft_tokens': 0},
+    })
+    profile_path = tmp_path / 'reports' / 'acceptance.json'
+    result = run_collector(server, baseline, profile_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    profile = json.loads(profile_path.read_text())
+    assert profile['num_speculative_tokens'] == 7
+    assert profile['categories']['math']['draft_acceptance_rate'] == pytest.approx(2 / 9)
+    assert profile['categories']['math']['mean_request_draft_acceptance_rate'] == 0.5
+    assert profile['categories']['math']['mean_acceptance_length'] == 2
+    assert profile['categories']['math']['expected_verify_tokens'] == 3
+    assert profile['categories']['history']['expected_verify_tokens'] is None
+    assert profile['questions']['one']['expected_verify_tokens'] == 1
+    assert profile['questions']['2']['expected_verify_tokens'] == 8
+    assert profile['questions']['2']['ttft_ms'] >= 0
+    assert profile['questions']['2']['tpot_ms'] >= 0
+    assert all('expected_verify_tokens' not in request for request in server[1]['requests'])
+
+    tools = [{'type': 'function', 'function': {'name': 'lookup'}}]
+    tasks = write_dataset(tmp_path / 'agent.jsonl', [
+        {'id': 'agent', 'category': 'math', 'messages': [
+            {'role': 'user', 'content': 'find value'},
+            {'role': 'assistant', 'tool_calls': [{'id': 'call_1'}]},
+            {'role': 'tool', 'tool_call_id': 'call_1', 'content': '42'},
+        ], 'tools': tools},
+        {'id': 'fallback-null', 'category': 'history', 'turns': ['null budget']},
+        {'id': 'fallback-missing', 'category': 'science', 'turns': ['missing budget']},
+    ])
+    output = tmp_path / 'scenario.jsonl'
+    result = run_cli(server, tasks, output, extra=[
+        '--scenario-budget-file', str(profile_path), '--eval_target', 'tool_call',
+        '--spec_step_num', '0', '--warmup-requests', '1', '--warmup-max-tokens', '2',
+    ])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert 'Scenario budgets cover 1/3 requests' in result.stdout
+    assert len(server[1]['requests']) == 7
+    assert 'expected_verify_tokens' not in server[1]['requests'][3]
+    by_prompt = {request['messages'][0]['content']: request for request in server[1]['requests'][4:]}
+    tagged = by_prompt['find value']
+    assert tagged['expected_verify_tokens'] == 3
+    assert tagged['messages'] == [{'role': 'user', 'content': 'find value'}]
+    assert tagged['tools'] == tools
+    assert 'expected_verify_tokens' not in by_prompt['null budget']
+    assert 'expected_verify_tokens' not in by_prompt['missing budget']
+    header = json.loads(result_path(output).read_text().splitlines()[0])['__payload__']
+    assert header['scenario_budget_file'] == str(profile_path.resolve())
+    assert header['spec_step_num'] == 7
+
+
+def test_collector_requires_server_request_counters(server, tmp_path):
+    dataset = write_dataset(tmp_path / 'ceval.jsonl', [{'id': 'one', 'turns': ['no metrics']}])
+    server[1]['spec_by_prompt']['no metrics'] = None
+    output = tmp_path / 'profile.json'
+    result = run_collector(server, dataset, output)
+    assert result.returncode != 0
+    assert 'missing metrics.speculative_decoding' in result.stderr
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    ('category', 'budget', 'k', 'message'),
+    [
+        ('unrelated', 4, 7, 'no matching categories'),
+        ('math', 9, 7, 'expected_verify_tokens must be in 1..8'),
+        ('math', 4, 6, '--spec_step_num must match'),
+    ],
+)
+def test_agent_rejects_unusable_scenario_profile_before_http(server, tmp_path, category, budget, k, message):
+    dataset = write_dataset(tmp_path / 'agent.jsonl', [{'id': 'one', 'category': 'math', 'turns': ['hello']}])
+    profile = tmp_path / 'profile.json'
+    profile.write_text(json.dumps({
+        'schema_version': 1,
+        'num_speculative_tokens': k,
+        'categories': {category: {'expected_verify_tokens': budget}},
+    }))
+    result = run_cli(server, dataset, tmp_path / 'scenario.jsonl', extra=[
+        '--scenario-budget-file', str(profile), '--warmup-requests', '2',
+    ])
+    assert result.returncode != 0
+    assert message in result.stderr
+    assert not server[1]['requests']
+    assert not server[1]['metrics_reads']
